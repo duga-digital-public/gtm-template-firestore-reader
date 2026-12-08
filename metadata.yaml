@@ -1,5 +1,5 @@
 homepage: "https://dugadigital.com"
 documentation: "https://github.com/duga-digital-public/gtm-template-firestore-reader#readme"
 versions:
-  - sha: 744efcc8a8b2f99da33685d4ded9a6f87f2d7095
+  - sha: 79fcd09aaa406b6ad6b56b19c0f56f9b859d01e4
     changeNotes: Initial release.
