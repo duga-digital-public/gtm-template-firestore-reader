@@ -1,0 +1,69 @@
+name: Notify Slack on Commit
+on:
+  push:
+    branches: [ main ]
+permissions:
+  contents: read   # enough to list a commit's files
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Slack
+        env:
+          # Repository secret: Settings > Secrets and variables > Actions > SLACK_WEBHOOK_URL
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          SERVER_URL: ${{ github.server_url }}
+          SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL secret is not set; skipping Slack notification."
+            exit 0
+          fi
+
+          # The commit message, author and file names are untrusted text. They are read from the event file with jq and
+          # never put into this script, so nothing in them can run as a command. jq also escapes them as JSON, and the
+          # def below escapes the three characters Slack treats as markup (&, < and >).
+          # The push event lists changed files for plain commits but leaves them empty for squash merges made on the
+          # website, so ask GitHub for the commit's files. If that fails the list is unknown (null), and the message
+          # leaves the "Files changed" line out rather than showing a wrong 0.
+          APIFILES="$(gh api "repos/$REPO/commits/$SHA" --jq '[.files[].filename]' 2>/dev/null || true)"
+          jq -e 'type == "array"' <<<"$APIFILES" >/dev/null 2>&1 || APIFILES=null
+
+          PAYLOAD="$(jq -c --arg repo "$REPO" --arg branch "$BRANCH" --arg server "$SERVER_URL" --argjson apifiles "$APIFILES" '
+            def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+            def lbl: esc | gsub("\\|"; "¦");
+            .head_commit as $c
+            | ($c.message | split("\n")[0]) as $title
+            | ([$title | scan("\\(#([0-9]+)\\)\\s*$")] | if length > 0 then .[0][0] else null end) as $pr
+            | ([$c.added[]?, $c.modified[]?, $c.removed[]?] | unique) as $eventfiles
+            | (if $apifiles != null then ($apifiles | unique) elif ($eventfiles | length) > 0 then $eventfiles else null end) as $files
+            | (($files // []) | map(split("/") | if length > 3 and .[0] == "clients" then .[0:3] elif length > 2 then .[0:2] else .[0:1] end | join("/")) | unique) as $areas
+            | ((.commits | length) - 1) as $more
+            | {
+                text: "\($repo): \($title | esc) (\($c.author.name | esc))",
+                blocks: ([
+                  { type: "section", text: { type: "mrkdwn", text: "*<\($c.url)|\($title | lbl)>*" } },
+                  { type: "section", fields: (
+                      [
+                        { type: "mrkdwn", text: "*Repository*\n<\($server)/\($repo)|\($repo)>" },
+                        { type: "mrkdwn", text: "*Branch*\n\($branch | esc)" },
+                        { type: "mrkdwn", text: "*Author*\n\($c.author.name | esc)" },
+                        { type: "mrkdwn", text: "*Commit*\n<\($c.url)|\($c.id[0:7])>" }
+                      ]
+                      + (if $files != null then [ { type: "mrkdwn", text: "*Files changed*\n\($files | length)\(if ($areas | length) > 0 then " in " + ($areas[0:4] | map(esc) | join(", ")) + (if ($areas | length) > 4 then " and \(($areas | length) - 4) more" else "" end) else "" end)" } ] else [] end)
+                      + (if $pr != null then [ { type: "mrkdwn", text: "*Pull request*\n<\($server)/\($repo)/pull/\($pr)|#\($pr)>" } ] else [] end)
+                    ) }
+                ]
+                + (if $more > 0 then [ { type: "context", elements: [ { type: "mrkdwn", text: "Plus \($more) earlier commit\(if $more == 1 then "" else "s" end) in this push" } ] } ] else [] end))
+              }
+          ' "$GITHUB_EVENT_PATH")" || PAYLOAD=""
+
+          # If the detail could not be built for any reason, still send the original one-line message.
+          if [ -z "$PAYLOAD" ]; then
+            PAYLOAD="$(jq -cn --arg repo "$REPO" '{text: ("New commit pushed to repository: " + $repo)}')"
+          fi
+
+          curl -sS --fail -X POST -H 'Content-type: application/json' --data "$PAYLOAD" "$SLACK_WEBHOOK_URL"
